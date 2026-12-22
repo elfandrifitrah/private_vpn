@@ -1,0 +1,268 @@
+#cloud-config
+package_update: true
+package_upgrade: true
+
+packages:
+  - wireguard
+  - ufw
+  - curl
+  - ca-certificates
+  - iptables
+
+write_files:
+  - path: /etc/sysctl.d/99-pvpn-wireguard.conf
+    permissions: "0644"
+    owner: root:root
+    content: |
+      net.ipv4.ip_forward = 1
+
+  - path: /etc/ssh/sshd_config.d/99-pvpn-hardening.conf
+    permissions: "0644"
+    owner: root:root
+    content: |
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      ChallengeResponseAuthentication no
+      PermitRootLogin prohibit-password
+      PubkeyAuthentication yes
+
+  - path: /etc/systemd/resolved.conf.d/99-pvpn-no-stub.conf
+    permissions: "0644"
+    owner: root:root
+    content: |
+      [Resolve]
+      DNSStubListener=no
+      DNS=1.1.1.1 9.9.9.9
+
+  - path: /opt/AdGuardHome/AdGuardHome.yaml
+    permissions: "0600"
+    owner: root:root
+    content: |
+      http:
+        pprof:
+          port: 6060
+          enabled: false
+        address: 10.10.0.1:3000
+        session_ttl: 720h
+      users: []
+      auth_attempts: 5
+      block_auth_min: 15
+      dns:
+        bind_hosts:
+          - 10.10.0.1
+        port: 53
+        anonymize_client_ip: true
+        ratelimit: 20
+        ratelimit_subnet_len_ipv4: 24
+        ratelimit_subnet_len_ipv6: 56
+        refuse_any: true
+        upstream_dns:
+          - https://dns.cloudflare.com/dns-query
+          - https://dns.quad9.net/dns-query
+        bootstrap_dns:
+          - 1.1.1.1
+          - 9.9.9.9
+        enable_dnssec: true
+        aaaa_disabled: true
+        cache_size: 4194304
+        cache_ttl_min: 0
+        cache_ttl_max: 0
+      tls:
+        enabled: false
+      querylog:
+        dir_path: ""
+        ignored: []
+        interval: 24h
+        size_memory: 1000
+        enabled: false
+        file_enabled: false
+      statistics:
+        dir_path: ""
+        ignored: []
+        interval: 24h
+        enabled: false
+      filters:
+        - enabled: true
+          url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_1.txt
+          name: AdGuard DNS filter
+          id: 1
+        - enabled: true
+          url: https://small.oisd.nl/
+          name: OISD Blocklist Small
+          id: 2
+      whitelist_filters: []
+      user_rules: []
+      dhcp:
+        enabled: false
+      filtering:
+        blocking_ipv4: ""
+        blocking_ipv6: ""
+        blocked_services:
+          schedule:
+            time_zone: UTC
+          ids: []
+        protection_disabled_until: null
+        safe_search:
+          enabled: false
+        blocking_mode: default
+        parental_block_host: family-block.dns.adguard.com
+        safebrowsing_block_host: standard-block.dns.adguard.com
+        rewrites: []
+        safebrowsing_cache_size: 1048576
+        safesearch_cache_size: 1048576
+        parental_cache_size: 1048576
+        cache_time: 30
+        filters_update_interval: 24
+        blocked_response_ttl: 10
+        filtering_enabled: true
+        parental_enabled: false
+        safebrowsing_enabled: true
+        protection_enabled: true
+      log:
+        enabled: false
+        file: ""
+        max_backups: 0
+        max_size: 100
+        max_age: 3
+        compress: false
+        local_time: false
+        verbose: false
+      os:
+        group: ""
+        user: ""
+        rlimit_nofile: 0
+      schema_version: 29
+
+  - path: /etc/systemd/system/AdGuardHome.service
+    permissions: "0644"
+    owner: root:root
+    content: |
+      [Unit]
+      Description=AdGuard Home DNS Blocker (wg0 internal only)
+      ConditionFileIsExecutable=/opt/AdGuardHome/AdGuardHome
+      After=network-online.target wg-quick@wg0.service
+      Wants=network-online.target wg-quick@wg0.service
+
+      [Service]
+      StartLimitInterval=5
+      StartLimitBurst=10
+      ExecStart=/opt/AdGuardHome/AdGuardHome -s run -c /opt/AdGuardHome/AdGuardHome.yaml -w /opt/AdGuardHome
+      WorkingDirectory=/opt/AdGuardHome
+      Restart=on-failure
+      RestartSec=5
+      LimitNOFILE=65536
+
+      [Install]
+      WantedBy=multi-user.target
+
+  - path: /usr/local/sbin/pvpn-init-oracle.sh
+    permissions: "0700"
+    owner: root:root
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+
+      # 1. Enable IPv4 forwarding
+      sysctl --system
+
+      # 2. Disable systemd-resolved stub listener so AdGuard Home can bind 10.10.0.1:53
+      systemctl restart systemd-resolved
+      ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf
+
+      # 3. Reload SSH with PasswordAuthentication no
+      systemctl reload ssh || systemctl reload sshd
+
+      # 4. Generate WireGuard server and initial Mac peer keypairs (0600)
+      mkdir -p /etc/wireguard
+      chmod 700 /etc/wireguard
+      umask 077
+      if [[ ! -f /etc/wireguard/server.key ]]; then
+        wg genkey | tee /etc/wireguard/server.key | wg pubkey > /etc/wireguard/server.pub
+      fi
+      if [[ ! -f /etc/wireguard/client-mac.key ]]; then
+        wg genkey | tee /etc/wireguard/client-mac.key | wg pubkey > /etc/wireguard/client-mac.pub
+      fi
+      chmod 0600 /etc/wireguard/server.key /etc/wireguard/server.pub /etc/wireguard/client-mac.key /etc/wireguard/client-mac.pub
+
+      PRIMARY_IF="$(ip -4 route show default | awk '/default/ {print $5; exit}')"
+      if [[ -z "${PRIMARY_IF}" ]]; then
+        echo "Failed to detect primary network interface" >&2
+        exit 1
+      fi
+
+      SERVER_PRIV="$(cat /etc/wireguard/server.key)"
+      CLIENT_PUB="$(cat /etc/wireguard/client-mac.pub)"
+
+      cat > /etc/wireguard/wg0.conf <<EOF
+      [Interface]
+      Address = 10.10.0.1/24
+      ListenPort = 443
+      PrivateKey = ${SERVER_PRIV}
+      PostUp = iptables -A FORWARD -i %i -j ACCEPT; iptables -A FORWARD -o %i -j ACCEPT; iptables -t nat -A POSTROUTING -o ${PRIMARY_IF} -j MASQUERADE
+      PostDown = iptables -D FORWARD -i %i -j ACCEPT; iptables -D FORWARD -o %i -j ACCEPT; iptables -t nat -D POSTROUTING -o ${PRIMARY_IF} -j MASQUERADE
+
+      [Peer]
+      # macOS client peer
+      PublicKey = ${CLIENT_PUB}
+      AllowedIPs = 10.10.0.2/32
+      EOF
+      chmod 0600 /etc/wireguard/wg0.conf
+
+      # 5. Configure UFW: public 22/tcp and 443/udp only; DNS (53) and AdGuard UI (3000) strictly in on wg0
+      ufw --force reset
+      ufw default deny incoming
+      ufw default allow outgoing
+      ufw default allow routed
+      ufw allow 22/tcp
+      ufw allow 443/udp
+      ufw allow in on wg0 to 10.10.0.1 port 53
+      ufw allow in on wg0 to 10.10.0.1 port 3000
+      ufw --force enable
+
+      # 6. Enable and start WireGuard
+      systemctl enable --now wg-quick@wg0
+
+      # 7. Install pinned AdGuard Home release with SHA256 checksum verification
+      AGH_VERSION="v0.107.56"
+      ARCH="$(uname -m)"
+      case "${ARCH}" in
+        x86_64)  AGH_ARCH="amd64" ;;
+        aarch64) AGH_ARCH="arm64" ;;
+        *)
+          echo "Unsupported architecture: ${ARCH}" >&2
+          exit 1
+          ;;
+      esac
+
+      TARBALL="AdGuardHome_linux_${AGH_ARCH}.tar.gz"
+      BASE_URL="https://github.com/AdguardTeam/AdGuardHome/releases/download/${AGH_VERSION}"
+      TMP_DIR="$(mktemp -d)"
+      trap 'rm -rf "${TMP_DIR}"' EXIT
+
+      curl -fsSL "${BASE_URL}/${TARBALL}" -o "${TMP_DIR}/${TARBALL}"
+      curl -fsSL "${BASE_URL}/checksums.txt" -o "${TMP_DIR}/checksums.txt"
+      (
+        cd "${TMP_DIR}"
+        grep "  \./${TARBALL}$\|  ${TARBALL}$" checksums.txt | sed 's|  \./|  |' | sha256sum -c -
+      )
+
+      tar -xzf "${TMP_DIR}/${TARBALL}" -C "${TMP_DIR}"
+      install -m 0755 "${TMP_DIR}/AdGuardHome/AdGuardHome" /opt/AdGuardHome/AdGuardHome
+      chmod 0600 /opt/AdGuardHome/AdGuardHome.yaml
+
+      systemctl daemon-reload
+      systemctl enable --now AdGuardHome.service
+
+      # 8. Write operator handoff file (remove client private key from VM after importing to macOS Keychain)
+      cat > /root/pvpn-connection-info.txt <<EOF
+      WireGuard Endpoint Port: 443 (UDP)
+      Server Public Key: $(cat /etc/wireguard/server.pub)
+      Client Address: 10.10.0.2/32
+      Client DNS: 10.10.0.1
+      Client Private Key: $(cat /etc/wireguard/client-mac.key)
+      AdGuard Home UI (via wg0 only): http://10.10.0.1:3000
+      EOF
+      chmod 0600 /root/pvpn-connection-info.txt
+
+runcmd:
+  - /usr/local/sbin/pvpn-init-oracle.sh

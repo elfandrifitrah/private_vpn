@@ -1,0 +1,28 @@
+[package]
+name = "private-vpn-desktop"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Lightweight macOS Tauri v2 desktop app for Private VPN"
+
+[lib]
+name = "private_vpn_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+pvpn-core = { path = "../../../crates/pvpn-core" }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
